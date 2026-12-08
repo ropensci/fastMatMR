@@ -1,0 +1,24 @@
+{
+  "projectTitle": "fastMatMR",
+  "description": "R package for fast Matrix Market (.mtx) sparse and dense matrix I/O backed by C++.",
+  "folders": [
+    "R",
+    "man",
+    "vignettes",
+    "src",
+    "docs"
+  ],
+  "excludeFolders": [
+    ".git",
+    ".pixi",
+    "tests",
+    "_pkgdown"
+  ],
+  "excludeFiles": [
+    "pixi.lock"
+  ],
+  "rules": [
+    "Use exported R functions documented in man/ and vignettes/ for Matrix Market reading and writing.",
+    "Maintain R CMD check cleanliness and CRAN/pkgdown documentation parity."
+  ]
+}

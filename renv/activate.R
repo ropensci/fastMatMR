@@ -9,8 +9,9 @@ local({
   project <- getwd()
 
   # use start-up diagnostics if enabled
-  diagnostics <- Sys.getenv("RENV_STARTUP_DIAGNOSTICS", unset = "FALSE")
-  if (diagnostics) {
+  diagnostics <- tolower(Sys.getenv("RENV_STARTUP_DIAGNOSTICS", unset = "FALSE"))
+  if (is.character(diagnostics) && length(diagnostics) == 1L && !is.na(diagnostics) &&
+      diagnostics %in% c("true", "t", "1")) {
     start <- Sys.time()
     profile <- tempfile("renv-startup-", fileext = ".Rprof")
     utils::Rprof(profile)
@@ -71,8 +72,12 @@ local({
   library(utils, lib.loc = .Library)
 
   # unload renv if it's already been loaded
-  if ("renv" %in% loadedNamespaces())
-    unloadNamespace("renv")
+  if ("renv" %in% loadedNamespaces()) {
+    tryCatch(
+      unloadNamespace("renv"),
+      error = function(err) warning(conditionMessage(err), call. = FALSE)
+    )
+  }
 
   # load bootstrap tools   
   `%||%` <- function(x, y) {
@@ -737,8 +742,9 @@ local({
   renv_bootstrap_library_root_name <- function(project) {
   
     # use project name as-is if requested
-    asis <- Sys.getenv("RENV_PATHS_LIBRARY_ROOT_ASIS", unset = "FALSE")
-    if (asis)
+    asis <- tolower(Sys.getenv("RENV_PATHS_LIBRARY_ROOT_ASIS", unset = "FALSE"))
+    if (is.character(asis) && length(asis) == 1L && !is.na(asis) &&
+        asis %in% c("true", "t", "1"))
       return(basename(project))
   
     # otherwise, disambiguate based on project's path
@@ -1036,7 +1042,8 @@ local({
   
   
   renv_bootstrap_in_rstudio <- function() {
-    commandArgs()[[1]] == "RStudio"
+    args <- commandArgs()
+    length(args) >= 1L && identical(args[[1L]], "RStudio")
   }
   
   # Used to work around buglet in RStudio if hook uses readline

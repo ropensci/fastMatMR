@@ -5,6 +5,9 @@
 #pragma once
 
 #include <functional>
+#include <cstdint>
+#include <limits>
+#include <type_traits>
 #include "fast_matrix_market.hpp"
 
 #include "chunking.hpp"
@@ -104,6 +107,107 @@ namespace fast_matrix_market {
     // Chunks
     ///////////////////////////////////////////////////////////////////
 
+    template <typename T>
+    T negated_skew(const T& v) {
+        if constexpr (is_complex<T>::value) {
+            using P = typename T::value_type;
+            if constexpr (std::is_integral_v<P> && std::is_signed_v<P>) {
+                const P lo = std::numeric_limits<P>::lowest();
+                if (v.real() == lo || v.imag() == lo) {
+                    throw invalid_mm("Skew-symmetric negation overflows the value type.");
+                }
+            }
+        } else if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
+            if (v == std::numeric_limits<T>::lowest()) {
+                throw invalid_mm("Skew-symmetric negation overflows the value type.");
+            }
+        }
+        return negate(v);
+    }
+
+    template <typename Index>
+    void ensure_index_fits(int64_t n) {
+        if (n < 0) {
+            throw invalid_mm("Negative matrix dimension.");
+        }
+        if constexpr (std::is_signed_v<Index>) {
+            if (n > static_cast<int64_t>(std::numeric_limits<Index>::max())) {
+                throw invalid_mm("Matrix dimension does not fit in coordinate type.");
+            }
+        } else if (static_cast<std::uint64_t>(n) >
+                   static_cast<std::uint64_t>(std::numeric_limits<Index>::max())) {
+            throw invalid_mm("Matrix dimension does not fit in coordinate type.");
+        }
+    }
+
+    template <typename Index>
+    bool one_based_oob(Index idx, int64_t limit) {
+        if (limit < 0) {
+            return true;
+        }
+        if constexpr (std::is_signed_v<Index>) {
+            return idx <= 0 || static_cast<int64_t>(idx) > limit;
+        } else {
+            return idx == 0 || static_cast<std::uint64_t>(idx) > static_cast<std::uint64_t>(limit);
+        }
+    }
+
+    template <typename Index>
+    bool zero_based_oob(Index idx, int64_t limit) {
+        if (limit < 0) {
+            return true;
+        }
+        if constexpr (std::is_signed_v<Index>) {
+            return idx < 0 || static_cast<int64_t>(idx) >= limit;
+        } else {
+            return static_cast<std::uint64_t>(idx) >= static_cast<std::uint64_t>(limit);
+        }
+    }
+
+    inline int64_t expected_stored_entries(const matrix_market_header& header) {
+        if (header.format != array || header.symmetry == general || header.object == vector) {
+            return header.nnz;
+        }
+        if (header.nrows != header.ncols) {
+            throw invalid_mm("Symmetric matrices must be square.");
+        }
+        if (header.nrows < 0) {
+            throw invalid_mm("Negative matrix dimension.");
+        }
+        const int64_t n = header.nrows;
+        if (n <= 1) {
+            return header.symmetry == skew_symmetric ? static_cast<int64_t>(0) : n;
+        }
+        const int64_t maxv = std::numeric_limits<int64_t>::max();
+        if (n > maxv / n || (maxv / n) - n < 1) {
+            throw invalid_mm("Matrix dimensions overflow entry count.");
+        }
+        if (header.symmetry == skew_symmetric) {
+            return (n * (n - 1)) / 2;
+        }
+        return (n * (n + 1)) / 2;
+    }
+
+    template <typename T>
+    bool skew_diagonal_nonzero(const T& v) {
+        if constexpr (is_complex<T>::value) {
+            return !(v.real() == 0 && v.imag() == 0);
+        } else if constexpr (std::is_arithmetic_v<T>) {
+            return !(v == static_cast<T>(0));
+        } else {
+            return false;
+        }
+    }
+
+    template <typename T>
+    void reject_nonreal_hermitian_diagonal(const T& v) {
+        if constexpr (is_complex<T>::value) {
+            if (!(v.imag() == 0)) {
+                throw invalid_mm("Hermitian diagonal must have zero imaginary part.");
+            }
+        }
+    }
+
     template <typename RET, typename T>
     RET get_symmetric_value(const T& v, const symmetry_type& symmetry) {
         switch (symmetry) {
@@ -113,7 +217,7 @@ namespace fast_matrix_market {
                 if constexpr (std::is_unsigned_v<T>) {
                     throw invalid_argument("Cannot load skew-symmetric matrix into unsigned value type.");
                 } else {
-                    return negate(v);
+                    return negated_skew(v);
                 }
             case hermitian:
                 return complex_conjugate(v);
@@ -137,7 +241,7 @@ namespace fast_matrix_market {
                     break;
                 case skew_symmetric:
                     if constexpr (!std::is_unsigned_v<typename HANDLER::value_type>) {
-                        handler.handle(col, row, negate(value));
+                        handler.handle(col, row, negated_skew(value));
                     } else {
                         throw invalid_argument("Cannot load skew-symmetric matrix into unsigned value type.");
                     }
@@ -173,7 +277,7 @@ namespace fast_matrix_market {
                 break;
             case skew_symmetric:
                 if constexpr (!std::is_unsigned_v<typename HANDLER::value_type>) {
-                    handler.handle(col, row, negate(value));
+                    handler.handle(col, row, negated_skew(value));
                 } else {
                     throw invalid_argument("Cannot load skew-symmetric matrix into unsigned value type.");
                 }
@@ -199,12 +303,15 @@ namespace fast_matrix_market {
             if (header.field == complex) {
                 pos = read_value(pos, end, value, options);
             } else {
-                typename value_type::value_type real;
+                typename value_type::value_type real{};
                 pos = read_value(pos, end, real, options);
                 value.real(real);
                 value.imag(0);
             }
         } else {
+            if (header.field == complex && std::is_arithmetic_v<value_type>) {
+                throw complex_incompatible("Matrix Market file has complex fields but passed data structure cannot handle complex values.");
+            }
             pos = read_value(pos, end, value, options);
         }
     }
@@ -214,6 +321,12 @@ namespace fast_matrix_market {
                                              line_counts line, HANDLER &handler, const read_options &options) {
         const char *pos = chunk.c_str();
         const char *end = pos + chunk.size();
+
+        ensure_index_fits<typename HANDLER::coordinate_type>(header.nrows);
+        ensure_index_fits<typename HANDLER::coordinate_type>(header.ncols);
+        if (header.symmetry != general && header.nrows != header.ncols) {
+            throw invalid_mm("Symmetric matrices must be square.");
+        }
 
         while (pos != end) {
             try {
@@ -239,16 +352,27 @@ namespace fast_matrix_market {
                 pos = bump_to_next_line(pos, end);
 
                 // validate
-                if (row <= 0 || static_cast<int64_t>(row) > header.nrows) {
+                if (one_based_oob(row, header.nrows)) {
                     throw invalid_mm("Row index out of bounds");
                 }
-                if (col <= 0 || static_cast<int64_t>(col) > header.ncols) {
+                if (one_based_oob(col, header.ncols)) {
                     throw invalid_mm("Column index out of bounds");
                 }
 
                 // Matrix Market is one-based
                 row = row - 1;
                 col = col - 1;
+
+                if (row == col && header.symmetry == skew_symmetric) {
+                    if (header.field == pattern) {
+                        throw invalid_mm("Skew-symmetric diagonal entries are not stored.");
+                    } else if (skew_diagonal_nonzero(value)) {
+                        throw invalid_mm("Skew-symmetric diagonal entries must be zero.");
+                    }
+                }
+                if (row == col && header.symmetry == hermitian && header.field != pattern) {
+                    reject_nonreal_hermitian_diagonal(value);
+                }
 
                 // Generalize symmetry
                 // This appears before the regular handler call for ExtraZeroElement handling.
@@ -283,6 +407,8 @@ namespace fast_matrix_market {
         const char *pos = chunk.c_str();
         const char *end = pos + chunk.size();
 
+        ensure_index_fits<typename HANDLER::coordinate_type>(header.vector_length);
+
         while (pos != end) {
             try {
                 typename HANDLER::coordinate_type row;
@@ -304,7 +430,7 @@ namespace fast_matrix_market {
                 pos = bump_to_next_line(pos, end);
 
                 // validate
-                if (row <= 0 || static_cast<int64_t>(row) > header.vector_length) {
+                if (one_based_oob(row, header.vector_length)) {
                     throw invalid_mm("Vector index out of bounds");
                 }
 
@@ -336,8 +462,14 @@ namespace fast_matrix_market {
         const char *pos = chunk.c_str();
         const char *end = pos + chunk.size();
 
+        ensure_index_fits<typename HANDLER::coordinate_type>(header.nrows);
+        ensure_index_fits<typename HANDLER::coordinate_type>(header.ncols);
+        if (header.symmetry != general && header.nrows != header.ncols) {
+            throw invalid_mm("Symmetric matrices must be square.");
+        }
+
         if (header.symmetry == skew_symmetric) {
-            if (row == 0 && col == 0 && header.nrows > 0) {
+            if (row == 0 && col == 0 && header.nrows > 0 && header.ncols > 0) {
                 // skew-symmetric matrices have zero diagonals
 //                if (test_flag(HANDLER::flags, kDense)) {
 //                    handler.handle(row, col, get_zero<typename HANDLER::value_type>());
@@ -355,12 +487,19 @@ namespace fast_matrix_market {
                     // empty line
                     break;
                 }
-                if (static_cast<int64_t>(col) >= header.ncols) {
+                if (zero_based_oob(col, header.ncols) || zero_based_oob(row, header.nrows)) {
                     throw invalid_mm("Too many values in array (file too long)");
+                }
+                if (header.symmetry == skew_symmetric && row == col) {
+                    throw invalid_mm("Skew-symmetric array stored an implicit diagonal value.");
                 }
 
                 read_real_or_complex(value, pos, end, header, options);
                 pos = bump_to_next_line(pos, end);
+
+                if (header.symmetry == hermitian && row == col) {
+                    reject_nonreal_hermitian_diagonal(value);
+                }
 
                 handler.handle(row, col, value);
 
@@ -472,6 +611,16 @@ namespace fast_matrix_market {
         if (header.format == array && header.field == pattern) {
             throw invalid_mm("Array matrices may not be pattern.");
         }
+        if (header.field == complex && std::is_arithmetic_v<typename HANDLER::value_type>) {
+            throw complex_incompatible("Matrix Market file has complex fields but passed data structure cannot handle complex values.");
+        }
+        if (header.nrows < 0 || header.ncols < 0 || header.nnz < 0
+            || (header.object == vector && header.vector_length < 0)) {
+            throw invalid_mm("Negative dimension or entry count.");
+        }
+        if (header.object != vector && header.symmetry != general && header.nrows != header.ncols) {
+            throw invalid_mm("Symmetric matrices must be square.");
+        }
 
         line_counts lc;
         bool threads = options.parallel_ok && options.num_threads != 1 && test_flag(HANDLER::flags, kParallelOk);
@@ -507,11 +656,10 @@ namespace fast_matrix_market {
         }
 
         // verify the file is not truncated
-        if (lc.element_num < header.nnz) {
-            if (!(header.symmetry != general && header.format == array)) {
-                throw invalid_mm(std::string("Truncated file. Expected another ") +
-                                 std::to_string(header.nnz - lc.element_num) + " lines.");
-            }
+        const int64_t expected = expected_stored_entries(header);
+        if (lc.element_num < expected) {
+            throw invalid_mm(std::string("Truncated file. Expected another ") +
+                             std::to_string(expected - lc.element_num) + " lines.");
         }
     }
 
